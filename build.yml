@@ -1,0 +1,609 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/res/values app/src/main/java/id/slotai
+          cat > settings.gradle.kts <<'EOF_SLOT'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SlotAI"
+          include(":app")
+          EOF_SLOT
+          cat > build.gradle.kts <<'EOF_SLOT'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_SLOT
+          cat > gradle.properties <<'EOF_SLOT'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF_SLOT
+          cat > app/build.gradle.kts <<'EOF_SLOT'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "id.slotai"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "id.slotai"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.webkit:webkit:1.11.0")
+          }
+          EOF_SLOT
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SLOT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="Slot AI"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.SlotAI">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- Tiap slot tampil sebagai task sendiri di layar Recents -->
+                  <activity
+                      android:name=".SlotActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:documentLaunchMode="intoExisting"
+                      android:exported="false"
+                      android:windowSoftInputMode="adjustResize" />
+              </application>
+          </manifest>
+          EOF_SLOT
+          cat > app/src/main/res/values/themes.xml <<'EOF_SLOT'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.SlotAI" parent="Theme.Material3.DayNight" />
+          </resources>
+          EOF_SLOT
+          cat > app/src/main/java/id/slotai/Models.kt <<'EOF_SLOT'
+          package id.slotai
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.UUID
+
+          enum class Provider(val label: String, val defaultUrl: String) {
+              CLAUDE("Claude", "https://claude.ai"),
+              CHATGPT("ChatGPT", "https://chatgpt.com"),
+              GEMINI("Gemini", "https://gemini.google.com"),
+              FLOW("Flow", "https://labs.google/fx/tools/flow"),
+              CUSTOM("Situs lain", "https://");
+          }
+
+          data class Slot(
+              val id: String,
+              var name: String,
+              val provider: Provider,
+              var url: String
+          ) {
+              /** Nama profil WebView: tiap slot punya cookie & storage sendiri. */
+              val profileName: String get() = "slot_$id"
+          }
+
+          class SlotStore(context: Context) {
+              private val prefs = context.getSharedPreferences("slots", Context.MODE_PRIVATE)
+
+              fun all(): MutableList<Slot> {
+                  val raw = prefs.getString("list", "[]") ?: "[]"
+                  val arr = JSONArray(raw)
+                  val out = mutableListOf<Slot>()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      val provider = runCatching { Provider.valueOf(o.getString("provider")) }
+                          .getOrDefault(Provider.CUSTOM)
+                      out += Slot(o.getString("id"), o.getString("name"), provider, o.getString("url"))
+                  }
+                  return out
+              }
+
+              fun save(list: List<Slot>) {
+                  val arr = JSONArray()
+                  list.forEach {
+                      arr.put(
+                          JSONObject()
+                              .put("id", it.id)
+                              .put("name", it.name)
+                              .put("provider", it.provider.name)
+                              .put("url", it.url)
+                      )
+                  }
+                  prefs.edit().putString("list", arr.toString()).apply()
+              }
+
+              fun add(name: String, provider: Provider, url: String): Slot {
+                  val slot = Slot(UUID.randomUUID().toString().replace("-", "").take(12), name, provider, url)
+                  save(all().also { it += slot })
+                  return slot
+              }
+
+              fun find(id: String?): Slot? = all().firstOrNull { it.id == id }
+          }
+          EOF_SLOT
+          cat > app/src/main/java/id/slotai/MainActivity.kt <<'EOF_SLOT'
+          package id.slotai
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.Menu
+          import android.view.MenuItem
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.PopupMenu
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import androidx.webkit.ProfileStore
+          import androidx.webkit.WebViewFeature
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var store: SlotStore
+              private lateinit var adapter: SlotAdapter
+              private lateinit var empty: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  title = "Slot AI"
+                  store = SlotStore(this)
+
+                  val rv = RecyclerView(this).apply { layoutManager = LinearLayoutManager(this@MainActivity) }
+                  adapter = SlotAdapter(store.all(), ::openSlot, ::showSlotMenu)
+                  rv.adapter = adapter
+
+                  empty = TextView(this).apply {
+                      text = "Belum ada slot.\nKetuk Tambah di kanan atas."
+                      gravity = Gravity.CENTER
+                  }
+
+                  val root = FrameLayout(this)
+                  root.addView(rv, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                  root.addView(empty, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                  setContentView(root)
+
+                  if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                      AlertDialog.Builder(this)
+                          .setTitle("WebView belum mendukung sesi terpisah")
+                          .setMessage(
+                              "Perbarui Android System WebView / Chrome lewat Play Store. " +
+                                  "Tanpa itu, semua slot memakai satu sesi yang sama."
+                          )
+                          .setPositiveButton("OK", null)
+                          .show()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  adapter.items = store.all()
+                  adapter.notifyDataSetChanged()
+                  empty.visibility = if (adapter.items.isEmpty()) View.VISIBLE else View.GONE
+              }
+
+              override fun onCreateOptionsMenu(menu: Menu): Boolean {
+                  menu.add(0, 1, 0, "Tambah").setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                  return true
+              }
+
+              override fun onOptionsItemSelected(item: MenuItem): Boolean {
+                  if (item.itemId == 1) {
+                      showAddDialog()
+                      return true
+                  }
+                  return super.onOptionsItemSelected(item)
+              }
+
+              private fun openSlot(slot: Slot) {
+                  startActivity(Intent(this, SlotActivity::class.java).putExtra("id", slot.id))
+              }
+
+              private fun showAddDialog() {
+                  val providers = Provider.values()
+                  val dp = resources.displayMetrics.density
+                  val pad = (20 * dp).toInt()
+
+                  val spinner = Spinner(this).apply {
+                      adapter = ArrayAdapter(
+                          this@MainActivity,
+                          android.R.layout.simple_spinner_dropdown_item,
+                          providers.map { it.label }
+                      )
+                  }
+                  val nameInput = EditText(this).apply { hint = "Nama slot" }
+                  val urlInput = EditText(this).apply { hint = "URL (https://...)" }
+
+                  fun autoName(p: Provider): String {
+                      val n = store.all().count { it.provider == p } + 1
+                      return "${p.label} $n"
+                  }
+
+                  spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(parent: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                          val p = providers[pos]
+                          nameInput.setText(autoName(p))
+                          urlInput.setText(p.defaultUrl)
+                          urlInput.visibility = if (p == Provider.CUSTOM) View.VISIBLE else View.GONE
+                      }
+                      override fun onNothingSelected(parent: AdapterView<*>?) {}
+                  }
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad / 2, pad, 0)
+                      addView(spinner)
+                      addView(nameInput)
+                      addView(urlInput)
+                  }
+
+                  AlertDialog.Builder(this)
+                      .setTitle("Tambah slot")
+                      .setView(box)
+                      .setNegativeButton("Batal", null)
+                      .setPositiveButton("Tambah") { _, _ ->
+                          val p = providers[spinner.selectedItemPosition]
+                          var url = urlInput.text.toString().trim()
+                          if (url.isNotEmpty() && !url.startsWith("http")) url = "https://$url"
+                          if (p == Provider.CUSTOM && url.length <= 8) {
+                              Toast.makeText(this, "URL tidak valid", Toast.LENGTH_SHORT).show()
+                              return@setPositiveButton
+                          }
+                          val name = nameInput.text.toString().trim().ifEmpty { autoName(p) }
+                          store.add(name, p, url)
+                          refresh()
+                      }
+                      .show()
+              }
+
+              private fun showSlotMenu(slot: Slot, anchor: View) {
+                  PopupMenu(this, anchor).apply {
+                      menu.add(0, 1, 0, "Ganti nama")
+                      menu.add(0, 2, 1, "Keluar akun (hapus sesi)")
+                      menu.add(0, 3, 2, "Hapus slot")
+                      setOnMenuItemClickListener {
+                          when (it.itemId) {
+                              1 -> rename(slot)
+                              2 -> confirm("Hapus sesi \"${slot.name}\"?", "Anda harus login ulang di slot ini.") {
+                                  wipeSession(slot)
+                              }
+                              3 -> confirm("Hapus slot \"${slot.name}\"?", "Slot dan sesinya dihapus permanen.") {
+                                  wipeSession(slot, quiet = true)
+                                  store.save(store.all().filter { s -> s.id != slot.id })
+                                  refresh()
+                              }
+                          }
+                          true
+                      }
+                      show()
+                  }
+              }
+
+              private fun rename(slot: Slot) {
+                  val input = EditText(this).apply { setText(slot.name) }
+                  AlertDialog.Builder(this)
+                      .setTitle("Ganti nama")
+                      .setView(input)
+                      .setNegativeButton("Batal", null)
+                      .setPositiveButton("Simpan") { _, _ ->
+                          val list = store.all()
+                          list.firstOrNull { it.id == slot.id }?.name =
+                              input.text.toString().trim().ifEmpty { slot.name }
+                          store.save(list)
+                          refresh()
+                      }
+                      .show()
+              }
+
+              private fun confirm(title: String, msg: String, onYes: () -> Unit) {
+                  AlertDialog.Builder(this)
+                      .setTitle(title)
+                      .setMessage(msg)
+                      .setNegativeButton("Batal", null)
+                      .setPositiveButton("Ya") { _, _ -> onYes() }
+                      .show()
+              }
+
+              private fun wipeSession(slot: Slot, quiet: Boolean = false) {
+                  if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+                  try {
+                      ProfileStore.getInstance().deleteProfile(slot.profileName)
+                      if (!quiet) Toast.makeText(this, "Sesi dihapus", Toast.LENGTH_SHORT).show()
+                  } catch (e: IllegalStateException) {
+                      // Profil masih dipakai oleh slot yang terbuka.
+                      Toast.makeText(this, "Tutup slot ini dulu (lewat Recents), lalu coba lagi", Toast.LENGTH_LONG).show()
+                  }
+              }
+          }
+
+          class SlotAdapter(
+              var items: List<Slot>,
+              private val onClick: (Slot) -> Unit,
+              private val onMenu: (Slot, View) -> Unit
+          ) : RecyclerView.Adapter<SlotAdapter.VH>() {
+
+              class VH(val tv: TextView) : RecyclerView.ViewHolder(tv)
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                  val ctx = parent.context
+                  val dp = ctx.resources.displayMetrics.density
+                  val tv = TextView(ctx).apply {
+                      layoutParams = RecyclerView.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                      setPadding((20 * dp).toInt(), (14 * dp).toInt(), (20 * dp).toInt(), (14 * dp).toInt())
+                      textSize = 16f
+                      val tvp = TypedValue()
+                      ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, tvp, true)
+                      setBackgroundResource(tvp.resourceId)
+                  }
+                  return VH(tv)
+              }
+
+              override fun onBindViewHolder(holder: VH, position: Int) {
+                  val s = items[position]
+                  holder.tv.text = "${s.name}\n${s.provider.label}"
+                  holder.tv.setOnClickListener { onClick(s) }
+                  holder.tv.setOnLongClickListener { onMenu(s, holder.tv); true }
+              }
+
+              override fun getItemCount() = items.size
+          }
+          EOF_SLOT
+          cat > app/src/main/java/id/slotai/SlotActivity.kt <<'EOF_SLOT'
+          package id.slotai
+
+          import android.annotation.SuppressLint
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Menu
+          import android.view.MenuItem
+          import android.view.ViewGroup
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.FrameLayout
+          import android.widget.ProgressBar
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+
+          class SlotActivity : AppCompatActivity() {
+
+              private lateinit var web: WebView
+              private lateinit var progress: ProgressBar
+              private lateinit var slot: Slot
+              private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+              private val filePicker = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  fileCallback?.onReceiveValue(
+                      WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                  )
+                  fileCallback = null
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val found = SlotStore(this).find(intent.getStringExtra("id"))
+                  if (found == null) {
+                      finish()
+                      return
+                  }
+                  slot = found
+                  title = slot.name
+
+                  web = WebView(this)
+
+                  // Kunci sesi terpisah: harus dipanggil sebelum konten apa pun dimuat.
+                  val isolated = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+                  if (isolated) {
+                      WebViewCompat.setProfile(web, slot.profileName)
+                      WebViewCompat.getProfile(web).cookieManager.setAcceptThirdPartyCookies(web, true)
+                  }
+
+                  web.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      // Hilangkan penanda WebView agar login Google lebih mungkin diterima.
+                      userAgentString = userAgentString
+                          .replace("; wv", "")
+                          .replace(Regex("Version/\\d+\\.\\d+ "), "")
+                  }
+
+                  progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      visibility = android.view.View.GONE
+                  }
+
+                  web.webViewClient = object : WebViewClient() {
+                      override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                          progress.visibility = android.view.View.VISIBLE
+                      }
+
+                      override fun onPageFinished(view: WebView, url: String?) {
+                          progress.visibility = android.view.View.GONE
+                          flushCookies()
+                      }
+
+                      override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                          val scheme = request.url.scheme ?: return false
+                          if (scheme == "http" || scheme == "https") return false
+                          try {
+                              startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                          } catch (_: ActivityNotFoundException) {
+                          }
+                          return true
+                      }
+                  }
+
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onProgressChanged(view: WebView, newProgress: Int) {
+                          progress.progress = newProgress
+                      }
+
+                      override fun onShowFileChooser(
+                          webView: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
+                          fileCallback?.onReceiveValue(null)
+                          fileCallback = callback
+                          return try {
+                              filePicker.launch(params.createIntent())
+                              true
+                          } catch (_: ActivityNotFoundException) {
+                              fileCallback = null
+                              false
+                          }
+                      }
+                  }
+
+                  val root = FrameLayout(this)
+                  root.addView(web, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                  root.addView(progress, ViewGroup.LayoutParams.MATCH_PARENT, 8)
+                  setContentView(root)
+
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (web.canGoBack()) web.goBack() else finish()
+                      }
+                  })
+
+                  if (savedInstanceState == null) web.loadUrl(slot.url) else web.restoreState(savedInstanceState)
+              }
+
+              override fun onSaveInstanceState(outState: Bundle) {
+                  super.onSaveInstanceState(outState)
+                  web.saveState(outState)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  web.onPause()
+                  flushCookies()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  web.onResume()
+              }
+
+              override fun onDestroy() {
+                  (web.parent as? ViewGroup)?.removeView(web)
+                  web.destroy()
+                  super.onDestroy()
+              }
+
+              private fun flushCookies() {
+                  if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                      WebViewCompat.getProfile(web).cookieManager.flush()
+                  } else {
+                      android.webkit.CookieManager.getInstance().flush()
+                  }
+              }
+
+              override fun onCreateOptionsMenu(menu: Menu): Boolean {
+                  menu.add(0, 1, 0, "Muat ulang")
+                  menu.add(0, 2, 1, "Ke beranda slot")
+                  return true
+              }
+
+              override fun onOptionsItemSelected(item: MenuItem): Boolean {
+                  when (item.itemId) {
+                      1 -> web.reload()
+                      2 -> web.loadUrl(slot.url)
+                      else -> return super.onOptionsItemSelected(item)
+                  }
+                  return true
+              }
+          }
+          EOF_SLOT
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlotAI-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
